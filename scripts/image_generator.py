@@ -19,7 +19,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import time
 import urllib.error
 import urllib.request
@@ -153,21 +152,27 @@ def as_name_list(value):
     return names
 
 
-def clean_generated_folders():
-    """Remove generated image folders from previous runs only."""
-    folders = [
-        SCENE_DIR,
-        CHARACTER_DIR,
-        LOCATION_DIR,
-        ENTITY_DIR,
-    ]
-
+def prepare_generated_folders():
+    """Create output folders without deleting assets from earlier runs."""
+    folders = [SCENE_DIR, CHARACTER_DIR, LOCATION_DIR, ENTITY_DIR]
     for folder in folders:
-        if folder.exists():
-            shutil.rmtree(folder)
         folder.mkdir(parents=True, exist_ok=True)
+    LOGGER.info("Output folders ready; existing generated assets preserved.")
 
-    LOGGER.info("Previous generated image folders cleaned.")
+
+def is_valid_image(path):
+    """Return True only when an existing image can be fully decoded."""
+    path = Path(path)
+    if not path.is_file() or path.stat().st_size < 1024:
+        return False
+    try:
+        with Image.open(path) as image:
+            image.verify()
+        with Image.open(path) as image:
+            image.load()
+            return image.width >= 256 and image.height >= 256
+    except (UnidentifiedImageError, OSError, ValueError):
+        return False
 
 
 def load_analysis():
@@ -648,17 +653,18 @@ def generate_image(
             if wait_time is None:
                 wait_time = min(retry_delay * attempt, 120)
 
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
+            reason = getattr(error, "reason", error)
+            reason_text = f"{type(reason).__name__}: {reason}"
             LOGGER.warning(
                 "Temporary image API connection error (attempt %s/%s): %s",
-                attempt,
-                max_retries,
-                error,
+                attempt, max_retries, reason_text,
             )
             if attempt == max_retries:
                 raise RuntimeError(
-                    f"Image API connection failed after {max_retries} attempts: "
-                    f"{error}"
+                    "Image API connection failed after "
+                    f"{max_retries} attempts. Cause: {reason_text}. "
+                    "Check internet access, DNS, firewall, and OpenRouter status."
                 ) from error
             wait_time = min(retry_delay * attempt, 120)
 
@@ -724,12 +730,27 @@ def generate_references(analysis, config):
                 continue
 
             name = as_text(item.get("name")) or f"{category}_{index}"
+            filename = f"{index:03d}_{safe_filename(name)}.png"
+            output_path = folder / filename
+
+            if is_valid_image(output_path):
+                LOGGER.info("Reusing existing reference image: %s", output_path)
+                references[collection_name][name] = {
+                    "path": str(output_path),
+                    "status": "success",
+                    "reused": True,
+                }
+                continue
+            elif output_path.exists():
+                LOGGER.warning("Removing invalid/incomplete reference image: %s", output_path)
+                output_path.unlink()
+
             if attempted >= reference_limit or rate_limited:
                 failures.append({
                     "category": category,
                     "name": name,
-                    "error": "Reference image skipped due to per-run limit "
-                             "or API rate limit.",
+                    "error": "Reference image deferred to a later run "
+                             "because the per-run limit was reached or API was rate-limited.",
                 })
                 references[collection_name][name] = {
                     "path": None,
@@ -737,10 +758,7 @@ def generate_references(analysis, config):
                 }
                 continue
 
-            filename = f"{index:03d}_{safe_filename(name)}.png"
-            output_path = folder / filename
             attempted += 1
-
             try:
                 path = generate_image(
                     prompt=build_prompt(category, item, analysis),
@@ -830,16 +848,12 @@ def generate_scene_images(analysis, config):
         200,
     )
 
-    effective_image_count = min(configured_image_count, per_run_limit)
-    selected_scenes = select_scene_images(scenes, effective_image_count)
-
-    if configured_image_count > per_run_limit:
-        LOGGER.warning(
-            "Scene image request capped from %s to %s this run. "
-            "Change generation.max_scene_images_per_run to override.",
-            configured_image_count,
-            per_run_limit,
-        )
+    selected_scenes = select_scene_images(scenes, configured_image_count)
+    LOGGER.info(
+        "Selected %s scenes. At most %s NEW scene images will be generated "
+        "in this run; existing valid images will be reused.",
+        len(selected_scenes), per_run_limit,
+    )
 
     max_retries = positive_int_setting(
         config, "generation", "max_retries", 3, 1, 5
@@ -852,6 +866,7 @@ def generate_scene_images(analysis, config):
 
     generated_scenes = []
     stop_after_rate_limit = False
+    new_generation_count = 0
 
     for index, scene in enumerate(selected_scenes, start=1):
         scene_number = scene.get("scene_number", index)
@@ -859,6 +874,21 @@ def generate_scene_images(analysis, config):
             f"scene_{index:03d}_story_{safe_filename(scene_number)}.png"
         )
         output_path = SCENE_DIR / filename
+
+        if is_valid_image(output_path):
+            LOGGER.info("Reusing existing scene image: %s", output_path)
+            generated_scenes.append({
+                "image_index": index,
+                "scene_number": scene_number,
+                "story_event": as_text(scene.get("story_event")),
+                "image_path": str(output_path),
+                "status": "success",
+                "reused": True,
+            })
+            continue
+        elif output_path.exists():
+            LOGGER.warning("Removing invalid/incomplete scene image: %s", output_path)
+            output_path.unlink()
 
         if stop_after_rate_limit:
             generated_scenes.append({
@@ -871,6 +901,17 @@ def generate_scene_images(analysis, config):
             })
             continue
 
+        if new_generation_count >= per_run_limit:
+            generated_scenes.append({
+                "image_index": index,
+                "scene_number": scene_number,
+                "story_event": as_text(scene.get("story_event")),
+                "image_path": None,
+                "status": "skipped",
+                "error": "Deferred to next run by max_scene_images_per_run.",
+            })
+            continue
+
         prompt = build_prompt(
             "scene",
             scene,
@@ -879,6 +920,7 @@ def generate_scene_images(analysis, config):
         )
 
         try:
+            new_generation_count += 1
             image_path = generate_image(
                 prompt=prompt,
                 output_path=output_path,
@@ -933,7 +975,7 @@ def main():
     config = load_config()
     analysis = load_analysis()
 
-    # Check the API key before deleting any previous generated assets.
+    # Validate credentials before starting; never delete previous generated assets.
     get_api_key()
 
     aspect_ratio = get_setting(config, "images", "aspect_ratio", "16:9")
@@ -951,7 +993,7 @@ def main():
     if configured_image_count <= 0:
         raise ValueError("video.image_count must be positive.")
 
-    clean_generated_folders()
+    prepare_generated_folders()
 
     LOGGER.info(
         "Story: %s | Valid scenes: %s",
@@ -997,7 +1039,7 @@ def main():
         "image_model": IMAGE_MODEL,
         "provider": "OpenRouter",
         "configured_max_scene_images": configured_image_count,
-        "max_scene_images_per_run": positive_int_setting(
+        "max_new_scene_images_per_run": positive_int_setting(
             config,
             "generation",
             "max_scene_images_per_run",
@@ -1028,8 +1070,10 @@ def main():
 
     if failed > 0 or skipped > 0 or successful == 0:
         raise RuntimeError(
-            "Scene image generation incomplete: "
-            f"{successful} successful, {failed} failed, {skipped} skipped."
+            "Scene image generation is not complete yet: "
+            f"{successful} successful (including reused), {failed} failed, "
+            f"{skipped} deferred/skipped. Existing assets were preserved. "
+            "Fix any reported error and run again to resume."
         )
 
     LOGGER.info("All selected scene images generated successfully.")
